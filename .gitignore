@@ -31,7 +31,6 @@ src/
 .DS_Store
 
 # local tooling
-.claude/
 *.log
 
 # Suspicious files used while trying the app must never end up in the
