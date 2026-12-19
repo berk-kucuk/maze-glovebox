@@ -4,7 +4,7 @@
 # `maze-glovebox-$pkgver.tar.gz` next to this file before invoking makepkg.
 
 pkgname=maze-glovebox
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=2
 pkgdesc="Maze Glovebox — open a suspicious file in a sealed box: no network, none of your files"
 arch=('any')

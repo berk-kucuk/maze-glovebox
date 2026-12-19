@@ -22,7 +22,7 @@ An attachment you did not expect, a PDF from a site you do not trust, a document
 |---|---|
 | **No network** | A network namespace of its own with no interface: not the internet, not your LAN, not even this computer's loopback. A document that tries to "phone home" — tracking pixels, exploit second stages — has nowhere to go. |
 | **None of your files** | Its home folder holds only the copy of this one file, on tmpfs. Your documents, SSH keys, browser profiles and other files do not exist inside. The system (`/usr`, `/opt`) is there read-only, so the app runs and can change nothing. Of `/etc` it sees only what programs need to start and look right; it never sees your user name, the machine ID or which VPN, Tor, wallet and Maze tools you run. It gets a made-up user, hostname and a fresh machine ID for every box. |
-| **No way to your other apps** | No session or system D-Bus, no sound, no GPU, no real X server, no capabilities, its own process list. It also cannot hand the file to a copy of the app already open outside the box. |
+| **No way to your other apps** | No session or system D-Bus, no sound, no GPU, no real X server, no capabilities, its own process list. It also cannot hand the file to a copy of the app already open outside the box. A seccomp filter closes the kernel interfaces a viewer never needs, and every socket type but local, IP and netlink. |
 | **Nothing left behind** | The copy and anything the app writes live in memory and are deleted when the app closes. The original is read once and never changed. |
 
 Only the Wayland socket goes in, so a window can appear. Unlike X11, Wayland does not let one app read another app's windows or keystrokes.
@@ -76,7 +76,7 @@ The script runs the tests, builds the package and stops; it never installs and n
 
 ## How it works
 
-Every box is an unprivileged [bubblewrap](https://github.com/containers/bubblewrap) sandbox (`--unshare-all --cap-drop ALL --new-session --die-with-parent`), started as you — no root, no service. Each opened file is a session of its own (`maze-glovebox --run`), so it keeps running if the window is closed; sessions list themselves in `$XDG_RUNTIME_DIR/maze-glovebox/sessions`, and an entry is only trusted while the process with that pid *and* that start time exists.
+Every box is an unprivileged [bubblewrap](https://github.com/containers/bubblewrap) sandbox (`--unshare-all --cap-drop ALL --new-session --die-with-parent`), started as you — no root, no service. Each opened file is a session of its own (`maze-glovebox --run`), so it keeps running if the window is closed. The file is read once into memory and copied into a tmpfs that belongs to the box alone, so what the app writes counts against the box's memory limit. The file's type is also read inside a small box, since working it out means parsing the file; sessions list themselves in `$XDG_RUNTIME_DIR/maze-glovebox/sessions`, and an entry is only trusted while the process with that pid *and* that start time exists.
 
 An app that exits within seconds complaining that it cannot open a display is restarted once in X11 mode (`mazeglovebox/core/x11run.sh`).
 

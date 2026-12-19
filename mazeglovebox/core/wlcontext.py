@@ -52,8 +52,12 @@ def _message(obj: int, opcode: int, payload: bytes = b"") -> bytes:
 class _Conn:
     def __init__(self, path: str):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-        self.sock.settimeout(5)
-        self.sock.connect(path)
+        try:
+            self.sock.settimeout(5)
+            self.sock.connect(path)
+        except OSError:
+            self.sock.close()
+            raise
         self.buf = b""
 
     def send(self, data: bytes, fds: list[int] | None = None) -> None:

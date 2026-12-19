@@ -68,6 +68,17 @@ class HandlerTestCase(Base):
         self.assertEqual(h.argv("/f"), ["kate", "/f"])
         h = handlers.Handler("x", "X", "", "app %F %F")
         self.assertEqual(h.argv("/f"), ["app", "/f"], "the file is placed once")
+        h = handlers.Handler("x", "X", "", "app --open=%f --rate=100%%")
+        self.assertEqual(h.argv("/f"), ["app", "--open=/f", "--rate=100%"],
+                         "a code inside an argument is expanded too")
+
+    def test_program_off_the_box_path_is_given_by_full_path(self):
+        """A program found on the user's PATH in a folder the box's PATH does
+        not have (/opt/x/bin) must still start inside."""
+        h = handlers.Handler("x", "X", "", "env A=1 viewer %f", program="/opt/x/bin/viewer")
+        self.assertEqual(h.argv("/f"), ["env", "A=1", "/opt/x/bin/viewer", "/f"])
+        ok = handlers.handler_from_desktop(self.desktop("cat", "cat %f"))
+        self.assertEqual(ok.argv("/f"), ["cat", "/f"], "found the same way inside: as written")
 
     def test_apps_that_cannot_run_in_the_box_are_marked(self):
         flat = handlers.handler_from_desktop(
@@ -100,16 +111,62 @@ class HandlerTestCase(Base):
 @unittest.skipUnless(_bwrap_ok(), "bubblewrap cannot create namespaces here")
 class BoxTestCase(Base):
     def inside(self, script: str) -> str:
-        stage = self.tmp / "stage"
-        stage.mkdir(exist_ok=True)
-        (stage / "suspicious.pdf").write_text("%PDF fake")
+        box = self.tmp / "box"
+        box.mkdir(exist_ok=True)
+        copy = os.memfd_create("t")
+        os.write(copy, b"%PDF fake")
+        os.lseek(copy, 0, os.SEEK_SET)
         filt = sandbox.seccomp_filter()
         try:
-            argv = sandbox.bwrap_argv(stage, ["bash", "-c", script], seccomp_fd=filt)
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=30, pass_fds=(filt,))
+            argv = sandbox.bwrap_argv(box, ["bash", "-c", script], seccomp_fd=filt,
+                                      files={"suspicious.pdf": copy})
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=30,
+                               pass_fds=(filt, copy))
         finally:
             os.close(filt)
+            os.close(copy)
         return r.stdout + r.stderr
+
+    def test_only_unix_ip_and_netlink_sockets(self):
+        """AF_ALG (kernel crypto) and AF_VSOCK (not network-namespaced: the
+        hypervisor in a VM) are kernel attack surface a viewer never needs."""
+        probe = (
+            "import socket, errno\n"
+            "for name, fam, typ in [('ALG', 38, 5), ('VSOCK', 40, 1), ('XDP', 44, 3),\n"
+            "                       ('HIGH', 0x100000026, 5), ('UNIX', 1, 1), ('INET', 2, 1),\n"
+            "                       ('INET6', 10, 1), ('NETLINK', 16, 3)]:\n"
+            "    try:\n"
+            "        import ctypes; libc = ctypes.CDLL(None, use_errno=True)\n"
+            "        fd = libc.syscall(41, ctypes.c_long(fam), typ, 0)\n"
+            "        print(name, 'open' if fd >= 0 else errno.errorcode[ctypes.get_errno()])\n"
+            "    except Exception as e: print(name, e)\n"
+        )
+        out = self.inside(f"python3 -c {shlex.quote(probe)}")
+        for name in ("ALG", "VSOCK", "XDP", "HIGH"):
+            self.assertIn(f"{name} EAFNOSUPPORT", out, out)
+        for name in ("UNIX", "INET", "INET6", "NETLINK"):
+            self.assertIn(f"{name} open", out, out)
+
+    def test_mounts_do_not_name_the_user(self):
+        """mountinfo shows where each bind mount comes from; the theme files
+        used to be bound from ~/.config, so the path gave the user name away."""
+        import getpass
+        home_cfg = Path(os.environ["XDG_CONFIG_HOME"]).parent / "home"
+        (home_cfg / ".config").mkdir(parents=True)
+        (home_cfg / ".config" / "kdeglobals").write_text("[General]\nfont=x\n")
+        with mock.patch.object(Path, "home", return_value=home_cfg):
+            out = self.inside("cat /proc/self/mountinfo; cat ~/.config/kdeglobals")
+        self.assertIn("font=x", out)
+        self.assertNotIn(getpass.getuser(), out)
+        self.assertNotIn(str(home_cfg), out)
+
+    def test_home_is_the_boxs_own(self):
+        """What the app writes goes to a tmpfs of the box's own, never to the
+        session's shared runtime folder, which a box could otherwise fill."""
+        out = self.inside("echo data > ~/written; findmnt -no FSTYPE,TARGET /home/glovebox")
+        self.assertIn("tmpfs", out)
+        self.assertEqual(list(self.runtime.rglob("written")), [])
+        self.assertEqual(list((self.tmp / "box").rglob("written")), [])
 
     def test_kernel_attack_surface_is_closed(self):
         """A taken-over viewer cannot reach the kernel interfaces most exploits use."""
@@ -206,11 +263,11 @@ class BoxTestCase(Base):
         """GB4: a crafted file must not be able to take the desktop's RAM.
         Read from outside: inside, the box has a cgroup namespace of its own."""
         from unittest import mock
-        stage = self.tmp / "stage"
-        stage.mkdir(exist_ok=True)
+        box = self.tmp / "box"
+        box.mkdir(exist_ok=True)
         filt = sandbox.seccomp_filter()
         try:
-            box_argv = sandbox.bwrap_argv(stage, ["sleep", "5"], seccomp_fd=filt)
+            box_argv = sandbox.bwrap_argv(box, ["sleep", "5"], seccomp_fd=filt)
             with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}):
                 argv = sandbox.limited(box_argv)
                 if argv[0] != "systemd-run":
@@ -234,22 +291,30 @@ class BoxTestCase(Base):
         finally:
             proc.kill()
             proc.wait(10)
+            proc.stderr.close()
 
     def test_staging_refuses_what_is_not_a_document(self):
         """GB5: a FIFO would hang the copy; /proc files are not documents."""
-        box = self.tmp / "box"
         fifo = self.tmp / "pipe.pdf"
         os.mkfifo(fifo)
         for bad in (fifo, Path("/proc/self/environ")):
             with self.assertRaises(session.SessionError):
-                session.stage_file(bad, box / bad.name.replace("/", "_"))
+                session.stage_file(bad)
         link = self.tmp / "link.pdf"
         real = self.tmp / "real.pdf"
         real.write_bytes(b"%PDF real")
         link.symlink_to(real)
-        inside = session.stage_file(link, self.tmp / "box2")
-        self.assertEqual((self.tmp / "box2" / "home" / "link.pdf").read_bytes(), b"%PDF real")
-        self.assertEqual(inside.name, "link.pdf")
+        fd, name = session.stage_file(link)
+        try:
+            self.assertEqual(os.read(fd, 100), b"%PDF real")
+        finally:
+            os.close(fd)
+        self.assertEqual(name, "link.pdf")
+        cfg = self.tmp / ".config"
+        cfg.write_text("x")
+        fd, name = session.stage_file(cfg)
+        os.close(fd)
+        self.assertEqual(name, "_.config", "does not take the theme files' place")
 
     def test_system_is_read_only(self):
         out = self.inside("touch /etc/x 2>/dev/null && echo WROTE-ETC; "
@@ -293,11 +358,12 @@ class SessionTestCase(Base):
         modes = []
         real = sandbox.bwrap_argv
 
-        def spy(stage, argv, x11=False, wayland=None, seccomp_fd=None):
+        def spy(box, argv, x11=False, wayland=None, seccomp_fd=None, files=None):
             modes.append(x11)
             if x11:          # do not start a real Xwayland in a test
-                return real(stage, ["true"], x11=False, wayland=wayland, seccomp_fd=seccomp_fd)
-            return real(stage, argv, x11=x11, wayland=wayland, seccomp_fd=seccomp_fd)
+                return real(box, ["true"], x11=False, wayland=wayland, seccomp_fd=seccomp_fd,
+                            files=files)
+            return real(box, argv, x11=x11, wayland=wayland, seccomp_fd=seccomp_fd, files=files)
         with mock.patch.object(sandbox, "bwrap_argv", side_effect=spy):
             session.run(f, h)
         self.assertEqual(modes, [False, True])
@@ -325,6 +391,34 @@ class SessionTestCase(Base):
         self.assertEqual(session.list_sessions(), [])
         self.assertFalse((paths.run_dir() / "boxes" / "dead").exists())
         self.assertEqual(session.list_sessions(), [])
+
+    def test_a_bad_entry_never_becomes_a_path(self):
+        """An entry's id is joined into a path for rmtree: only hex ids."""
+        victim = paths.run_dir(create=True) / "keep"
+        victim.mkdir()
+        d = paths.sessions_dir(create=True)
+        (d / "x.json").write_text('{"id": "../keep", "pid": 1, "file": "/x", "app": "A"}')
+        self.assertEqual(session.list_sessions(), [])
+        self.assertTrue(victim.exists())
+        self.assertFalse((d / "x.json").exists())
+
+    def test_a_leftover_box_folder_is_cleaned_up(self):
+        left = paths.run_dir(create=True) / "boxes" / "0123456789"
+        left.mkdir(parents=True)
+        session.list_sessions()
+        self.assertFalse(left.exists())
+
+    def test_endless_stderr_is_not_kept(self):
+        """An app that prints without end: only the tail is kept, in memory."""
+        f = self.tmp / "a.txt"
+        f.write_text("x")
+        h = handlers.handler_from_desktop(self.desktop(
+            "noisy", "bash -c 'head -c 50000000 /dev/zero | tr \\\\0 x >&2; "
+                     "echo >&2; echo last-line >&2; exit 3' %f"))
+        notes = []
+        code = session.run(f, h, notify=lambda k, **kw: notes.append((k, kw)))
+        self.assertEqual(code, 3)
+        self.assertIn(("failed", {"app": "noisy", "detail": "last-line"}), notes)
 
     def test_unusable_app_is_refused(self):
         f = self.tmp / "a.txt"

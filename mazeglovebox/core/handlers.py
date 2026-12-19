@@ -16,11 +16,15 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 _FIELD_CODES = {"%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"}
 _FILE_CODES = {"%f", "%F", "%u", "%U"}
+# The box's PATH (sandbox.bwrap_argv): a program found elsewhere on the
+# user's PATH is put in by its full path.
+_BOX_PATH = ("/usr/local/bin", "/usr/bin", "/opt/bin")
 SYSTEM_PREFIXES = ("/usr/", "/opt/")
 
 
@@ -34,6 +38,7 @@ class Handler:
     mimes: list[str] = field(default_factory=list)
     reason: str = ""            # why it cannot run in the box; "" = it can
     hidden: bool = False        # NoDisplay: a helper entry, not an app in the menu
+    program: str = ""           # full path of the program, as the box sees it
 
     @property
     def usable(self) -> bool:
@@ -43,18 +48,47 @@ class Handler:
         """The command line with the file put where the Exec line wants it."""
         args = shlex.split(self.exec_line)
         out, placed = [], False
-        for a in args:
-            if a in _FILE_CODES:
-                if not placed:
-                    out.append(file_in_box)
-                    placed = True
-            elif a in _FIELD_CODES:
+        for i, a in enumerate(args):
+            if a in _FIELD_CODES or (a in _FILE_CODES and placed):
                 continue
-            else:
-                out.append(a.replace("%%", "%"))
+            expanded, used = _expand(a, None if placed else file_in_box)
+            placed = placed or used
+            if i == _program_index(args) and self.program and not os.path.isabs(expanded):
+                expanded = self.program
+            out.append(expanded)
         if not placed:
             out.append(file_in_box)
         return out
+
+
+def _expand(arg: str, file: str | None) -> tuple[str, bool]:
+    """Field codes inside one argument (``--open=%f``): %% is a percent sign,
+    a file code is the file (once), any other code is dropped."""
+    out, used, i = [], False, 0
+    while i < len(arg):
+        c = arg[i]
+        if c == "%" and i + 1 < len(arg):
+            code = arg[i:i + 2]
+            if code == "%%":
+                out.append("%")
+            elif code in _FILE_CODES and file is not None and not used:
+                out.append(file)
+                used = True
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out), used
+
+
+def _program_index(args: list[str]) -> int:
+    """Where the program is: first, or after ``env`` and its settings."""
+    if args and args[0] == "env":
+        for i, a in enumerate(args[1:], 1):
+            if "=" not in a and not a.startswith("-"):
+                return i
+        return len(args)
+    return 0
 
 
 def desktop_dirs() -> list[Path]:
@@ -89,27 +123,44 @@ def _read_entry(path: Path, lang: str) -> dict | None:
     return fields
 
 
-def _unusable_reason(exec_line: str) -> str:
+def _resolve(exec_line: str) -> tuple[str, str]:
+    """(why it cannot run in the box or "", the program's path in the box)."""
     try:
         args = shlex.split(exec_line)
     except ValueError:
-        return "unreadable"
+        return "unreadable", ""
     if not args:
-        return "unreadable"
-    prog = args[0]
-    if args[0] == "env":
-        rest = [a for a in args[1:] if "=" not in a]
-        prog = rest[0] if rest else ""
+        return "unreadable", ""
+    i = _program_index(args)
+    prog = args[i] if i < len(args) else ""
     base = os.path.basename(prog)
     if base in ("flatpak", "snap") or "/snap/" in prog:
-        return "sandboxed_package"
-    resolved = prog if os.path.isabs(prog) else shutil.which(prog) or ""
-    if not resolved:
-        return "missing"
-    resolved = os.path.realpath(resolved)
-    if not resolved.startswith(SYSTEM_PREFIXES):
-        return "outside_system"
-    return ""
+        return "sandboxed_package", ""
+    if not prog:
+        found = ""
+    elif os.path.isabs(prog):
+        found = prog
+    else:
+        found = shutil.which(prog) or ""
+    if not found:
+        return "missing", ""
+    real = os.path.realpath(found)
+    if not real.startswith(SYSTEM_PREFIXES):
+        return "outside_system", ""
+    # Keep the name the program was called by (some look at argv[0]) when the
+    # box sees it at that path; a link from ~/.local/bin is not in the box.
+    if os.path.isabs(found) and found.startswith(SYSTEM_PREFIXES):
+        in_box = found
+    else:
+        in_box = real
+    if not os.path.isabs(prog) and os.path.dirname(in_box) in _BOX_PATH \
+            and shutil.which(prog, path=os.pathsep.join(_BOX_PATH)) == in_box:
+        in_box = ""             # found the same way inside: leave it as written
+    return "", in_box
+
+
+def _unusable_reason(exec_line: str) -> str:
+    return _resolve(exec_line)[0]
 
 
 def handler_from_desktop(path: str | Path, lang: str = "en") -> Handler | None:
@@ -117,10 +168,11 @@ def handler_from_desktop(path: str | Path, lang: str = "en") -> Handler | None:
     f = _read_entry(path, lang)
     if f is None:
         return None
+    reason, program = _resolve(f["Exec"])
     return Handler(desktop_id=path.name, name=f["_name"], path=str(path),
                    exec_line=f["Exec"], icon=f.get("Icon", ""),
                    mimes=[m for m in f.get("MimeType", "").split(";") if m],
-                   reason=_unusable_reason(f["Exec"]),
+                   reason=reason, program=program,
                    hidden=f.get("NoDisplay") == "true")
 
 
@@ -132,19 +184,72 @@ def find_desktop(desktop_id: str) -> Path | None:
     return None
 
 
+# Run inside a box: the shared-mime-info database (what Dolphin uses) through
+# Qt, then libmagic's `file` where Qt is not there.
+_SNIFF_QT = ("from PyQt6.QtCore import QMimeDatabase\n"
+             "import sys\n"
+             "print(QMimeDatabase().mimeTypeForFile(sys.argv[1]).name())\n")
+
+
+def _valid_mime(out: str) -> str:
+    out = out.strip().split(";")[0]
+    if out.count("/") == 1 and all(c.isalnum() or c in "/.+-_" for c in out):
+        return out
+    return ""
+
+
+def _sniff_in_box(path: str) -> str:
+    """Read the file's type inside a throwaway box: the file is hostile, and
+    the magic parsers (shared-mime-info, libmagic) are code that reads it.
+    The box has no network, no home and only this file, read-only."""
+    from mazeglovebox.core import sandbox
+    if not shutil.which("bwrap"):
+        return ""
+    name = os.path.basename(path) or "file"
+    inside = f"/f/{name}"
+    try:
+        filt = sandbox.seccomp_filter()
+    except RuntimeError:
+        return ""
+    base = ["bwrap", "--unshare-all", "--unshare-user", "--disable-userns",
+            "--seccomp", str(filt), "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL",
+            "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/opt", "/opt",
+            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib", "/lib64",
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--dir", "/f", "--ro-bind", path, inside,
+            "--clearenv", "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", "/tmp",
+            "--setenv", "QT_QPA_PLATFORM", "offscreen", "--"]
+    cmds = []
+    py = sys.executable
+    if py and os.path.realpath(py).startswith(SYSTEM_PREFIXES) and py.startswith(SYSTEM_PREFIXES):
+        cmds.append([py, "-I", "-c", _SNIFF_QT, inside])
+    cmds.append(["file", "--brief", "--mime-type", "--", inside])
+    try:
+        for cmd in cmds:
+            try:
+                r = subprocess.run(base + cmd, capture_output=True, text=True,
+                                   timeout=10, pass_fds=(filt,), stdin=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            # Qt's answer for "could not tell" is the default; libmagic may know.
+            out = _valid_mime(r.stdout) if r.returncode == 0 else ""
+            if out and out != "application/octet-stream":
+                return out
+        return ""
+    finally:
+        os.close(filt)
+
+
 def mime_type(path: str | Path) -> str:
     """The file's MIME type the way the desktop sees it."""
-    for cmd in (["xdg-mime", "query", "filetype", str(path)],
-                ["file", "--brief", "--mime-type", str(path)]):
-        if shutil.which(cmd[0]):
-            try:
-                out = subprocess.run(cmd, capture_output=True, text=True,
-                                     timeout=10).stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                out = ""
-            if "/" in out and " " not in out:
-                return out.split(";")[0]
-    guess, _ = mimetypes.guess_type(str(path))
+    path = os.path.abspath(path)
+    found = _sniff_in_box(path)
+    if found:
+        return found
+    # By name only: nothing here reads the file.
+    guess, _ = mimetypes.guess_type(path)
     return guess or "application/octet-stream"
 
 
